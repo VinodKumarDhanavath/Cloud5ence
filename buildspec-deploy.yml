@@ -1,0 +1,20 @@
+# DeployDEV / DeployPRD stage (CodeBuild). Receives the built site from BuildAndTest as its input.
+# SITE_BUCKET and DISTRIBUTION_ID come from the CodeBuild project (set by the pipeline template),
+# so the same file deploys dev or prd without any change.
+version: 0.2
+
+phases:
+  pre_build:
+    on-failure: ABORT
+    commands:
+      - test -n "$SITE_BUCKET" || { echo "SITE_BUCKET is not set"; exit 1; }
+      - test -n "$DISTRIBUTION_ID" || { echo "DISTRIBUTION_ID is not set"; exit 1; }
+      - test -f index.html || { echo "index.html missing from the build artifact"; exit 1; }
+      - echo "Deploying $(find . -type f | wc -l) files to s3://$SITE_BUCKET"
+
+  build:
+    on-failure: ABORT
+    commands:
+      - aws s3 sync ./_next/ "s3://${SITE_BUCKET}/_next/" --cache-control "public,max-age=31536000,immutable" --only-show-errors
+      - aws s3 sync ./ "s3://${SITE_BUCKET}/" --exclude "_next/*" --cache-control "public,max-age=0,must-revalidate" --only-show-errors
+      - aws cloudfr      - aws cloudfr      - aws clution-id "$DISTRIBUTION_ID" --paths "/*" --query "Invalidation.Id" --output text

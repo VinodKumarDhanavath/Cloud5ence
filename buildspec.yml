@@ -1,0 +1,38 @@
+# BuildAndTest stage (CodeBuild). Same file for the development and master pipelines.
+# It installs, tests, builds, and hands the built site (out/) to the next stage as an artifact.
+# It does NOT deploy: buildspec-deploy.yml does that, so the exact tested files are what ships.
+#
+# Note: in buildspec v0.2 all commands share ONE shell, so a `cd` carries over to later
+# commands and phases. Every path below starts from $CODEBUILD_SRC_DIR (the repo root) to avoid that trap.
+version: 0.2
+
+env:
+  variables:
+    APP_DIR: Cloud5ence_v1
+    PNPM_VERSION: "11.19.0"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+    commands:
+      - npm install --global "pnpm@${PNPM_VERSION}"
+      - cd "$CODEBUILD_SRC_DIR/$APP_DIR" && pnpm install --frozen-lockfile
+
+  pre_build:
+    on-failure: ABORT # a failing test stops the run; nothing is built or deployed
+    commands:
+      - bash "$CODEBUILD_SRC_DIR/scripts/test.sh"
+
+  build:
+    on-failure: ABORT
+    commands:
+      - cd "$CODEBUILD_SRC_DIR/$APP_DIR" && pnpm build
+      # Fail loudly if the export did not produce the files the site needs
+      - test -f "$CODEBUILD_SRC_DIR/$APP_DIR/out/index.html"
+      - test -f "$CODEBUILD_SRC_DIR/$APP_DIR/out/404.html"
+
+artifacts:
+  base-directory: Cloud5ence_v1/out
+  files:
+    - "**/*"
