@@ -1,0 +1,320 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Cloud5ence CI/CD for one environment, modelled on the WDR pipelines:
+  Source (GitHub) -> BuildAndTest (CodeBuild) -> [ApprovePRD, prd only] -> Deploy (CodeBuild).
+  One stack per environment: dev follows `development`, prd follows `master`.
+  Deploy in ca-central-1.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, prd]
+    Default: dev
+  BranchName:
+    Type: String
+    Default: development
+    Description: Git branch this pipeline follows (development for dev, master for prd).
+  ConnectionArn:
+    Type: String
+    AllowedPattern: "arn:aws:(codestar-connections|codeconnections):.+"
+    Description: ARN of the AVAILABLE GitHub connection (created once, outside this stack).
+  FullRepositoryId:
+    Type: String
+    Default: VinodKumarDhanavath/Cloud5ence
+  SiteBucketName:
+    Type: String
+    Description: Site bucket from the matching front-end stack (BucketName output).
+  SiteBucketRegion:
+    Type: String
+    Default: us-east-1
+  DistributionId:
+    Type: String
+    Description: CloudFront distribution from the matching front-end stack (DistributionId output).
+
+Conditions:
+  IsPrd: !Equals [!Ref Environment, prd]
+
+Resources:
+  # ---------- Where the pipeline passes files between stages ----------
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireArtifacts
+            Status: Enabled
+            ExpirationInDays: 30
+      Tags:
+        - { Key: CreatedBy, Value: !Ref "AWS::StackName" }
+        - { Key: application_name, Value: cloud5ence }
+        - { Key: environment, Value: !Ref Environment }
+
+  # ---------- Logs (explicit, with retention, like WDR) ----------
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/codebuild/cloud5ence-${Environment}-build
+      RetentionInDays: 14
+
+  DeployLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/codebuild/cloud5ence-${Environment}-deploy
+      RetentionInDays: 14
+
+  # ---------- IAM: one least-privilege role per job ----------
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub ${BuildLogGroup.Arn}
+              - Sid: Artifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Resource: !Sub ${ArtifactBucket.Arn}/*
+      Tags:
+        - { Key: CreatedBy, Value: !Ref "AWS::StackName" }
+        - { Key: application_name, Value: cloud5ence }
+        - { Key: environment, Value: !Ref Environment }
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub ${DeployLogGroup.Arn}
+              - Sid: ReadArtifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub ${ArtifactBucket.Arn}/*
+              - Sid: ListSiteBucket # needed by `aws s3 sync` to compare files
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${SiteBucketName}
+              - Sid: WriteSiteFiles # upload only; no delete, no bucket settings
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub arn:aws:s3:::${SiteBucketName}/*
+              - Sid: InvalidateThisDistributionOnly
+                Effect: Allow
+                Action: cloudfront:CreateInvalidation
+                Resource: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistributionId}
+      Tags:
+        - { Key: CreatedBy, Value: !Ref "AWS::StackName" }
+        - { Key: application_name, Value: cloud5ence }
+        - { Key: environment, Value: !Ref Environment }
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codepipeline.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: pipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ArtifactObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject]
+                Resource: !Sub ${ArtifactBucket.Arn}/*
+              - Sid: ArtifactBucket
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation, s3:GetBucketVersioning]
+                Resource: !GetAtt ArtifactBucket.Arn
+              - Sid: RunBuilds
+                Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource:
+                  - !GetAtt BuildProject.Arn
+                  - !GetAtt DeployProject.Arn
+              - Sid: UseGitHubConnection
+                Effect: Allow
+                Action: [codeconnections:UseConnection, codestar-connections:UseConnection]
+                Resource: !Ref ConnectionArn
+      Tags:
+        - { Key: CreatedBy, Value: !Ref "AWS::StackName" }
+        - { Key: application_name, Value: cloud5ence }
+        - { Key: environment, Value: !Ref Environment }
+
+  # ---------- CodeBuild projects (free-tier size) ----------
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub cloud5ence-${Environment}-build
+      Description: Install, test (scripts/test.sh) and build the static site.
+      ServiceRole: !GetAtt BuildRole.Arn
+      TimeoutInMinutes: 15
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: buildspec.yml
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogGroup
+      Tags:
+        - { Key: CreatedBy, Value: !Ref "AWS::StackName" }
+        - { Key: application_name, Value: cloud5ence }
+        - { Key: environment, Value: !Ref Environment }
+
+  DeployProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub cloud5ence-${Environment}-deploy
+      Description: Upload the tested build to the site bucket and invalidate CloudFront.
+      ServiceRole: !GetAtt DeployRole.Arn
+      TimeoutInMinutes: 10
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: buildspec-deploy.yml
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        EnvironmentVariables:
+          - { Name: SITE_BUCKET, Value: !Ref SiteBucketName }
+          - { Name: SITE_BUCKET_REGION, Value: !Ref SiteBucketRegion }
+          - { Name: DISTRIBUTION_ID, Value: !Ref DistributionId }
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref DeployLogGroup
+      Tags:
+        - { Key: CreatedBy, Value: !Ref "AWS::StackName" }
+        - { Key: application_name, Value: cloud5ence }
+        - { Key: environment, Value: !Ref Environment }
+
+  # ---------- The pipeline ----------
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub cloud5ence-${Environment}-pipeline
+      PipelineType: V2
+      ExecutionMode: QUEUED # runs one at a time, in order; none is cancelled
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucket
+      Triggers:
+        - ProviderType: CodeStarSourceConnection
+          GitConfiguration:
+            SourceActionName: Source
+            Push:
+              - Branches:
+                  Includes: [!Ref BranchName]
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: Source
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: "1"
+              Configuration:
+                ConnectionArn: !Ref ConnectionArn
+                FullRepositoryId: !Ref FullRepositoryId
+                BranchName: !Ref BranchName
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts:
+                - Name: SourceOutput
+        - Name: BuildAndTest
+          Actions:
+            - Name: BuildAndTest
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: "1"
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts:
+                - Name: SourceOutput
+              OutputArtifacts:
+                - Name: BuildOutput
+        - !If
+          - IsPrd
+          - Name: ApprovePRD
+            Actions:
+              - Name: ApprovePRD
+                ActionTypeId:
+                  Category: Approval
+                  Owner: AWS
+                  Provider: Manual
+                  Version: "1"
+                Configuration:
+                  CustomData: Check https://dev.cloud5ence.com first, then approve to publish this build to cloud5ence.com.
+          - !Ref "AWS::NoValue"
+        - Name: !If [IsPrd, DeployPRD, DeployDEV]
+          Actions:
+            - Name: Deploy
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: "1"
+              Configuration:
+                ProjectName: !Ref DeployProject
+                PrimarySource: SourceOutput # buildspec-deploy.yml comes from the source
+              InputArtifacts:
+                - Name: SourceOutput
+                - Name: BuildOutput # the tested site, at $CODEBUILD_SRC_DIR_BuildOutput
+      Tags:
+        - { Key: CreatedBy, Value: !Ref "AWS::StackName" }
+        - { Key: application_name, Value: cloud5ence }
+        - { Key: environment, Value: !Ref Environment }
+
+Outputs:
+  PipelineName:
+    Value: !Ref Pipeline
+  PipelineConsoleUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${Pipeline}/view
