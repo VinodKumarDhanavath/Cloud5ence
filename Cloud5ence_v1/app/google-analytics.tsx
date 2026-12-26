@@ -1,18 +1,20 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import Script from "next/script";
+
+const PRODUCTION_HOSTS = ["cloud5ence.com", "www.cloud5ence.com"];
+
+// The hostname never changes while the page is open, so there is nothing to subscribe to.
+const subscribe = () => () => {};
+const isProductionHost = () => PRODUCTION_HOSTS.includes(window.location.hostname);
+// During the static build there is no window: treat it as "not production" (GA off).
+const isProductionHostOnServer = () => false;
 
 /** GA4 is optional and only runs on the public production domain. */
 export function GoogleAnalytics({ measurementId }: { measurementId?: string }) {
-  const [productionHost, setProductionHost] = useState(false);
+  const productionHost = useSyncExternalStore(subscribe, isProductionHost, isProductionHostOnServer);
   const id = measurementId?.trim();
-
-  useEffect(() => {
-    setProductionHost(
-      ["cloud5ence.com", "www.cloud5ence.com"].includes(window.location.hostname),
-    );
-  }, []);
 
   if (!productionHost || !id || !/^G-[A-Z0-9]+$/.test(id)) return null;
 
